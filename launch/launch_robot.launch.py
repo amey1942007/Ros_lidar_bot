@@ -100,7 +100,8 @@ def _launch_setup(context, *args, **kwargs):
         respawn=True,
         respawn_delay=3.0,
         parameters=[{
-            "serial_port": "/dev/ttyACM1",
+            # Stable by-id path (Arduino Mega): ttyACM0/1 swap with plug order.
+            "serial_port": "/dev/serial/by-id/usb-Arduino__www.arduino.cc__0042_24238313835351914100-if00",
             "baud_rate": 500000,
             "output_topic": "/imu",
             "frame_id": "imu_link",
@@ -120,7 +121,8 @@ def _launch_setup(context, *args, **kwargs):
         respawn=True,
         respawn_delay=3.0,
         parameters=[{
-            "serial_port": "/dev/ttyACM0",
+            # Stable by-id path (DDSM115 driver board, QinHeng 1a86:55d3).
+            "serial_port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5AAF279685-if00",
             "baud_rate": 115200,
             # 20 Hz encoder feedback → denser wheel odometry for the EKF.
             "poll_rate": 20.0,
