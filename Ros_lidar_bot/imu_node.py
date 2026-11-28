@@ -32,8 +32,10 @@ Jazzy notes:
   • No Jazzy-specific API differences affect this node.
 
 Parameters (override via launch or --ros-args -p):
-  serial_port        (string, default '/dev/ttyACM0')  — Arduino Mega USB port
-  baud_rate          (int,    default 115200)          — must match Arduino Serial.begin()
+  serial_port        (string, default '/dev/ttyACM1')  — Arduino Mega USB port
+  baud_rate          (int,    default 500000)          — must match Arduino Serial.begin()
+  imu_upside_down    (bool,   default False)           — apply 180° roll mount correction
+                                                          (measured accel z = +9.2 at rest => face up)
   output_topic       (string, default '/imu')
   frame_id           (string, default 'imu_link')
   publish_rate       (float,  default 50.0)           — max Hz (throttles if Arduino faster)
@@ -106,6 +108,9 @@ class ImuNode(Node):
         self._frame_id    = self.declare_parameter("frame_id", "imu_link").value
         self._rate_hz     = self.declare_parameter("publish_rate", 50.0).value
         self._timeout     = self.declare_parameter("timeout", 0.1).value
+        # True = BNO055 mounted upside-down (180° roll about X) -> flip to ROS
+        # body frame. False = chip face up, X arrow to robot front.
+        self._upside_down = self.declare_parameter("imu_upside_down", False).value
 
         # ── Gyro bias estimation ─────────────────────────────────────────────
         # The BNO055 gyro has a small static bias. With the EKF integrating
@@ -205,7 +210,17 @@ class ImuNode(Node):
 
         # Required fields
         try:
-            qx, qy, qz, qw = _normalize_quat(obj["orientation"])
+            o = obj["orientation"]
+            if all(float(o[k]) == 0.0 for k in ("x", "y", "z", "w")):
+                # All-zero quaternion = BNO055 not answering on I2C (the Mega
+                # still prints zeros). Don't publish a fake identity pose.
+                self.get_logger().warn(
+                    "IMU sends all-zero quaternion: BNO055 not responding on the "
+                    "Mega (check I2C wiring SDA=20 SCL=21, power, address 0x28).",
+                    throttle_duration_sec=5.0,
+                )
+                return
+            qx, qy, qz, qw = _normalize_quat(o)
             gx, gy, gz = (
                 float(obj["angular_velocity"]["x"]),
                 float(obj["angular_velocity"]["y"]),
@@ -233,51 +248,30 @@ class ImuNode(Node):
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self._frame_id
 
-        # Correct for upside-down mounting: 180° roll about X-axis.
-        #
-        # Physical mounting:
-        #   Sensor X = Body X  (same direction)
-        #   Sensor Y = -Body Y (flipped)
-        #   Sensor Z = -Body Z (flipped)
-        #
-        # BNO055 reports q_raw = q_{World→Sensor}.
-        # We need          q_body = q_{World→Body}.
-        #
-        # Derivation:
-        #   q_{World→Sensor} = q_{World→Body} · q_{Body→Sensor}
-        #   q_raw            = q_body         · q_mount
-        #   q_body           = q_raw          · q_mount⁻¹    (post-multiply)
-        #
-        # q_mount     = 180° about X = (x=1, y=0, z=0, w=0)
-        # q_mount_inv = conjugate    = (x=-1, y=0, z=0, w=0)
-        #
-        # Hamilton product q_raw(qw,qx,qy,qz) · q_mount_inv(-i):
-        #   (qw + qx·i + qy·j + qz·k) · (-i)
-        #   = qx·(-i²) + (-qw)·i + (-qz)·j + qy·k
-        #   = qx  +  (-qw)·i  +  (-qz)·j  +  qy·k
-        #   In ROS (x,y,z,w): qx_c=-qw, qy_c=-qz, qz_c=qy, qw_c=qx
-        #
-        # ⚠ Previous code used q_rot · q_raw (pre-multiply) which gave INVERTED yaw
-        #   (CCW rotation produced -90° instead of +90°), causing the LiDAR scan to
-        #   rotate in the OPPOSITE direction to the robot's true heading in the map.
-        qx_c, qy_c, qz_c, qw_c = -qw, -qz, qy, qx
-        norm = (qx_c**2 + qy_c**2 + qz_c**2 + qw_c**2)**0.5
-        if norm > 1e-6:
-            qx_c /= norm
-            qy_c /= norm
-            qz_c /= norm
-            qw_c /= norm
+        if self._upside_down:
+            # Upside-down mount (old Mega sketch sends raw sensor-frame data):
+            # 180° roll about X.  Sensor X = Body X, Y = -Body Y, Z = -Body Z.
+            #   q_raw = q_{World→Sensor} = q_body · q_mount,  q_mount = (1,0,0,0)
+            #   q_body = q_raw · q_mount⁻¹   (POST-multiply; pre-multiplying
+            #   inverts yaw and makes the scan rotate against the robot)
+            # Hamilton product with q_mount⁻¹ = (-1,0,0,0) in (x,y,z,w):
+            qx_c, qy_c, qz_c, qw_c = -qw, -qz, qy, qx
+            norm = (qx_c**2 + qy_c**2 + qz_c**2 + qw_c**2) ** 0.5
+            qx_c, qy_c, qz_c, qw_c = (
+                qx_c / norm, qy_c / norm, qz_c / norm, qw_c / norm
+            )
+            bgx, bgy, bgz = gx, -gy, -gz
+            ax, ay, az = ax, -ay, -az
         else:
-            qx_c, qy_c, qz_c, qw_c = 0.0, 0.0, 0.0, 1.0
+            # Chip face UP, X arrow = robot front: sensor frame == ROS body frame.
+            qx_c, qy_c, qz_c, qw_c = qx, qy, qz, qw
+            bgx, bgy, bgz = gx, gy, gz
 
         msg.orientation.x = qx_c
         msg.orientation.y = qy_c
         msg.orientation.z = qz_c
         msg.orientation.w = qw_c
         msg.orientation_covariance = [float(v) for v in ori_cov]
-
-        # Body-frame rates after the 180° roll mount correction.
-        bgx, bgy, bgz = gx, -gy, -gz
 
         # ── Startup gyro bias estimation (robot assumed stationary) ──────────
         if not self._bias_done:
@@ -318,8 +312,8 @@ class ImuNode(Node):
         msg.angular_velocity_covariance = [float(v) for v in gyr_cov]
 
         msg.linear_acceleration.x = ax
-        msg.linear_acceleration.y = -ay
-        msg.linear_acceleration.z = -az
+        msg.linear_acceleration.y = ay   # already mount-corrected above
+        msg.linear_acceleration.z = az
         msg.linear_acceleration_covariance = [float(v) for v in acc_cov]
 
         with self._lock:
